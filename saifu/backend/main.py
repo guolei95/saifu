@@ -726,7 +726,8 @@ async def create_plan(body: PlanInput, request: Request):
     call_ctx_type.set("plan")
     call_ctx_admin.set(_is_admin_request(request))
     try:
-        plan = await asyncio.to_thread(generate_plan, competition, body.education_level, body.time_commitment)
+        profile = body.model_dump(exclude={"competitionId"})
+        plan = await asyncio.to_thread(generate_plan, competition, profile=profile)
     except PlanGenerationError as exc:
         raise HTTPException(status_code=502, detail=str(exc) or "规划生成失败，请稍后重试")
     return {
@@ -745,6 +746,15 @@ class SavedPlan(BaseModel):
     timePlan: str
     learning: list[str]
     experience: str
+    weeklyPlan: list[dict] = []
+    weeklyBudget: float | None = None
+    weeklyBudgetNote: str = ""
+    startDate: str = ""
+    updatedAt: str = ""
+    flow: dict | None = None
+    learningPath: list[dict] = []
+    experienceTips: list[dict] = []
+    timeFit: dict | None = None
     source: str = "api"
     owner: str | None = None
 

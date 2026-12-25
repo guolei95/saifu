@@ -8,7 +8,7 @@ from uuid import UUID
 import httpx
 from fastapi import HTTPException, Request
 
-from services.budget import _redis_enabled, _redis_pipeline, REDIS_KEY_PREFIX
+from services.budget import _redis_enabled, _redis_pipeline, REDIS_KEY_PREFIX, UpstashUnavailable
 from storage import get_storage
 
 
@@ -60,21 +60,30 @@ def save(owner, record):
         get_storage().save_match_history(owner, record)
         return
     key = f"{REDIS_KEY_PREFIX}:matches:{owner}"
-    _redis_pipeline([["HSET", key, record["task_id"], json.dumps(_summary(record), ensure_ascii=False)],
-                     ["SET", f"{key}:{record['task_id']}", json.dumps(record, ensure_ascii=False)]])
+    try:
+        _redis_pipeline([["HSET", key, record["task_id"], json.dumps(_summary(record), ensure_ascii=False)],
+                         ["SET", f"{key}:{record['task_id']}", json.dumps(record, ensure_ascii=False)]])
+    except UpstashUnavailable:
+        get_storage().save_match_history(owner, record)
 
 
 def get(owner, task_id):
     if not _redis_enabled():
         return _visible(get_storage().get_match_history(owner, task_id))
-    raw = _redis_pipeline([["GET", f"{REDIS_KEY_PREFIX}:matches:{owner}:{task_id}"]])[0]
+    try:
+        raw = _redis_pipeline([["GET", f"{REDIS_KEY_PREFIX}:matches:{owner}:{task_id}"]])[0]
+    except UpstashUnavailable:
+        return _visible(get_storage().get_match_history(owner, task_id))
     return _visible(json.loads(raw)) if raw else None
 
 
 def list_records(owner):
     if _redis_enabled():
-        raws = _redis_pipeline([["HVALS", f"{REDIS_KEY_PREFIX}:matches:{owner}"]])[0]
-        records = [json.loads(raw) for raw in raws or []]
+        try:
+            raws = _redis_pipeline([["HVALS", f"{REDIS_KEY_PREFIX}:matches:{owner}"]])[0]
+            records = [json.loads(raw) for raw in raws or []]
+        except UpstashUnavailable:
+            records = [_summary(record) for record in get_storage().list_match_history(owner)]
     else:
         records = [_summary(record) for record in get_storage().list_match_history(owner)]
     return sorted((_visible(record) for record in records), key=lambda record: record["created_at"], reverse=True)

@@ -61,31 +61,51 @@ def _storage_backend() -> str:
     return "upstash" if UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN else "file"
 
 
+# Upstash 连不上时（凭据错/库被暂停/额度用尽/网络不通），降级回本地文件存储，
+# 而不是让匹配记录/规划功能直接 503。服务重启后标志复位，Upstash 恢复即可自动切回。
+_upstash_healthy = True
+
+
+class UpstashUnavailable(RuntimeError):
+    """Upstash 不可用。调用方捕获后应回退到本地文件存储。"""
+
+
+def _disable_upstash() -> None:
+    global _upstash_healthy
+    _upstash_healthy = False
+
+
 def _redis_enabled() -> bool:
-    return _storage_backend() == "upstash"
+    return _storage_backend() == "upstash" and _upstash_healthy
 
 
 def _redis_pipeline(commands: list[list]):
     """执行 Upstash REST pipeline，返回每条命令的 result。"""
-    if not _redis_enabled():
+    if not _storage_backend() == "upstash":
         raise RuntimeError("Upstash Redis is not configured")
-    resp = httpx.post(
-        f"{UPSTASH_REDIS_REST_URL}/pipeline",
-        headers={
-            "Authorization": f"Bearer {UPSTASH_REDIS_REST_TOKEN}",
-            "Content-Type": "application/json",
-        },
-        json=commands,
-        timeout=REDIS_TIMEOUT_SECONDS,
-    )
-    resp.raise_for_status()
-    payload = resp.json()
+    try:
+        resp = httpx.post(
+            f"{UPSTASH_REDIS_REST_URL}/pipeline",
+            headers={
+                "Authorization": f"Bearer {UPSTASH_REDIS_REST_TOKEN}",
+                "Content-Type": "application/json",
+            },
+            json=commands,
+            timeout=REDIS_TIMEOUT_SECONDS,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+    except Exception as exc:
+        _disable_upstash()
+        raise UpstashUnavailable(f"Upstash unavailable: {type(exc).__name__}") from exc
     if not isinstance(payload, list):
-        raise RuntimeError(f"Unexpected Upstash response: {payload}")
+        _disable_upstash()
+        raise UpstashUnavailable(f"Unexpected Upstash response: {payload}")
     results = []
     for item in payload:
         if "error" in item:
-            raise RuntimeError(item["error"])
+            _disable_upstash()
+            raise UpstashUnavailable(item["error"])
         results.append(item.get("result"))
     return results
 
